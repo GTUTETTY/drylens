@@ -1,0 +1,229 @@
+"""Zero-dependency JSON-RPC 2.0 stdio MCP server for DryLens."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any, TextIO
+
+from drylens.languages import parse_language_filter
+from drylens.models import ScanOptions
+from drylens.scanner import scan_directory
+
+SERVER_NAME = "drylens"
+SERVER_VERSION = "0.1.0"
+PROTOCOL_VERSION = "2024-11-05"
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "drylens_top_refactors",
+        "description": (
+            "Scan a codebase (TypeScript/TSX, Python, Swift/SwiftUI, Kotlin/Compose) "
+            "using Tree-sitter AST analysis and return the Top N highest-leverage DRY "
+            "refactors combining duplicate UI components, duplicate functions, and "
+            "extractable magic constants / design tokens."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Absolute or relative directory/file path to scan.",
+                },
+                "top": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 25,
+                    "default": 5,
+                    "description": "Maximum number of top refactors to return.",
+                },
+                "languages": {
+                    "type": "string",
+                    "description": "Optional comma-separated filter (e.g. 'swift,kt,ts,py').",
+                },
+                "includeTests": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include test files in scan.",
+                },
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "drylens_scan_constants",
+        "description": (
+            "Find extractable magic constants and design-token drift (repeated hex colors, "
+            "padding/spacing dimensions, API URLs, numeric thresholds, config strings) "
+            "across TypeScript/TSX, Python, Swift, and Kotlin."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Directory or file path to scan."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 15},
+                "minOccurrences": {"type": "integer", "minimum": 2, "maximum": 50, "default": 3},
+                "languages": {"type": "string", "description": "Optional language filter."},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "drylens_scan_clones",
+        "description": (
+            "Detect structural AST clones (Type-1 exact, Type-2 renamed, Type-3 near) "
+            "for SwiftUI Views, Jetpack Compose @Composables, React TSX components, and "
+            "functions across TypeScript, Python, Swift, and Kotlin."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Directory or file path to scan."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 15},
+                "minLines": {"type": "integer", "minimum": 3, "maximum": 100, "default": 6},
+                "languages": {"type": "string", "description": "Optional language filter."},
+            },
+            "required": ["path"],
+        },
+    },
+]
+
+
+def _make_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+
+def _make_tool_result(
+    req_id: Any, payload: dict[str, Any], *, is_error: bool = False
+) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": {
+            "content": [{"type": "text", "text": json.dumps(payload, indent=2)}],
+            "isError": is_error,
+        },
+    }
+
+
+def handle_jsonrpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
+    """Process one parsed JSON-RPC 2.0 request and return a response dict (or None)."""
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if not isinstance(method, str):
+        return _make_error(req_id, -32600, "Invalid Request: missing method.")
+
+    # Notifications have no id and expect no reply
+    if req_id is None and method.startswith("notifications/"):
+        return None
+
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
+            },
+        }
+
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+
+    if method == "tools/call":
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        if not isinstance(name, str) or not isinstance(args, dict):
+            return _make_error(req_id, -32602, "Invalid tools/call parameters.")
+        try:
+            raw_path = args.get("path")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                raise ValueError("Argument 'path' must be a non-empty string.")
+            target = Path(raw_path).resolve()
+            langs = parse_language_filter(args.get("languages"))
+
+            if name == "drylens_top_refactors":
+                top = max(1, min(25, int(args.get("top", 5))))
+                include_tests = bool(args.get("includeTests", False))
+                report = scan_directory(
+                    target,
+                    ScanOptions(languages=langs, top=top, include_tests=include_tests),
+                )
+                return _make_tool_result(
+                    req_id,
+                    {
+                        "root": report.root,
+                        "filesScanned": report.files_scanned,
+                        "filesByLanguage": report.files_by_language,
+                        "durationMs": round(report.duration_ms, 2),
+                        "topRefactors": [r.to_dict() for r in report.top_refactors],
+                    },
+                )
+
+            if name == "drylens_scan_constants":
+                limit = max(1, min(50, int(args.get("limit", 15))))
+                min_occ = max(2, min(50, int(args.get("minOccurrences", 3))))
+                report = scan_directory(
+                    target,
+                    ScanOptions(languages=langs, min_constant_occurrences=min_occ),
+                )
+                return _make_tool_result(
+                    req_id,
+                    {
+                        "root": report.root,
+                        "filesScanned": report.files_scanned,
+                        "totalConstantsFound": len(report.constants),
+                        "constants": [c.to_dict() for c in report.constants[:limit]],
+                    },
+                )
+
+            if name == "drylens_scan_clones":
+                limit = max(1, min(50, int(args.get("limit", 15))))
+                min_lines = max(3, min(100, int(args.get("minLines", 6))))
+                report = scan_directory(
+                    target,
+                    ScanOptions(languages=langs, min_clone_lines=min_lines),
+                )
+                return _make_tool_result(
+                    req_id,
+                    {
+                        "root": report.root,
+                        "filesScanned": report.files_scanned,
+                        "totalClonesFound": len(report.clones),
+                        "clones": [c.to_dict() for c in report.clones[:limit]],
+                    },
+                )
+
+            return _make_error(req_id, -32601, f"Unknown tool: {name}")
+        except Exception as exc:
+            return _make_tool_result(req_id, {"error": str(exc)}, is_error=True)
+
+    return _make_error(req_id, -32601, f"Method not found: {method}")
+
+
+def serve_stdio(stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout) -> int:
+    """Run newline-delimited JSON-RPC 2.0 MCP server loop over stdio."""
+    for raw_line in stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError as exc:
+            resp: dict[str, Any] | None = _make_error(None, -32700, f"Parse error: {exc}")
+        else:
+            if not isinstance(msg, dict):
+                resp = _make_error(None, -32600, "Invalid Request: expected JSON object.")
+            else:
+                resp = handle_jsonrpc_message(msg)
+        if resp is not None:
+            stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            stdout.flush()
+    return 0

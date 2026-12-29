@@ -1,0 +1,72 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "drylens"
+version = "0.1.0"
+description = "Multi-language Tree-sitter CLI and MCP server that ranks the highest-leverage DRY refactors across TypeScript/TSX, Python, Swift/SwiftUI, and Kotlin/Compose."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "Timucin Ilmaz", email = "timucinilmaz@gmail.com" }]
+keywords = [
+  "tree-sitter",
+  "ast",
+  "refactoring",
+  "code-clones",
+  "magic-constants",
+  "mcp",
+  "swiftui",
+  "jetpack-compose",
+  "typescript",
+  "python",
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = [
+  "tree-sitter>=0.23.0",
+  "tree-sitter-typescript>=0.23.0",
+  "tree-sitter-python>=0.23.0",
+  "tree-sitter-swift>=0.7.0",
+  "tree-sitter-kotlin>=1.1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "mypy>=1.13.0",
+  "pytest>=8.3.0",
+  "ruff>=0.8.0",
+]
+
+[project.scripts]
+drylens = "drylens.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/drylens"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+warn_unreachable = true
+packages = ["drylens"]
+mypy_path = "src"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
