@@ -378,7 +378,13 @@ export function parseB(raw: string): string[] {
     lines = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]
     assert len(lines) == 2
     tool_names = [t["name"] for t in lines[0]["result"]["tools"]]
-    assert tool_names == ["drylens_top_refactors", "drylens_scan_constants", "drylens_scan_clones"]
+    assert tool_names == [
+        "drylens_top_refactors",
+        "drylens_scan_constants",
+        "drylens_scan_clones",
+        "drylens_diff",
+        "drylens_clone_drift",
+    ]
 
     payload = json.loads(lines[1]["result"]["content"][0]["text"])
     assert payload["filesScanned"] == 2

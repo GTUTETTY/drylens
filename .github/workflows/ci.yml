@@ -24,3 +24,4 @@ jobs:
       - run: mypy src
       - run: pytest -v
       - run: drylens scan src --top 5 --json
+      - run: drylens diff src --base HEAD --head WORKTREE --json

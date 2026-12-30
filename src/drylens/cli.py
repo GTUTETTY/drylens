@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from drylens import __version__
+from drylens.diff import diff_git_refs
 from drylens.languages import parse_language_filter
 from drylens.mcp_server import serve_stdio
 from drylens.models import ScanOptions, ScanReport
@@ -49,7 +50,7 @@ def format_report_text(report: ScanReport) -> str:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="drylens",
-        description="Tree-sitter CLI & MCP server that ranks the highest-leverage DRY refactors.",
+        description="Tree-sitter CLI & MCP server for DRY refactor ranking and PR clone drift.",
     )
     parser.add_argument("--version", action="version", version=f"drylens {__version__}")
     sub = parser.add_subparsers(dest="command")
@@ -76,6 +77,56 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Exit with code 1 if max impact score >= threshold (for CI gates)",
+    )
+
+    diff_p = sub.add_parser(
+        "diff",
+        help="Analyze a git diff/PR for clone drift (fix-propagation warnings) & new duplication",
+    )
+    diff_p.add_argument("path", nargs="?", default=".", help="Target repo or subdirectory")
+    diff_p.add_argument(
+        "--base",
+        default="HEAD~1",
+        help="Base git ref to compare against (e.g. origin/main, HEAD~1)",
+    )
+    diff_p.add_argument(
+        "--head",
+        default="WORKTREE",
+        help="Head git ref or WORKTREE for current working directory (default: WORKTREE)",
+    )
+    diff_p.add_argument(
+        "--lang",
+        default=None,
+        help="Comma-separated languages (ts,tsx,py,swift,kt)",
+    )
+    diff_p.add_argument("--min-lines", type=int, default=6, help="Minimum lines per clone unit")
+    diff_p.add_argument(
+        "--min-occurrences",
+        type=int,
+        default=3,
+        help="Minimum occurrences per extractable constant",
+    )
+    diff_p.add_argument("--include-tests", action="store_true", help="Include test files")
+    diff_p.add_argument(
+        "--format",
+        choices=("text", "json", "markdown", "sarif"),
+        default="text",
+        help="Output format (default: text)",
+    )
+    diff_p.add_argument("--json", action="store_true", help="Shorthand for --format json")
+    diff_p.add_argument("--sarif", action="store_true", help="Shorthand for --format sarif")
+    diff_p.add_argument(
+        "--fail-on-drift",
+        nargs="?",
+        const="high",
+        choices=("high", "any"),
+        default=None,
+        help="Exit with code 1 if clone drift warnings are found (default: high; or 'any')",
+    )
+    diff_p.add_argument(
+        "--fail-on-new-clones",
+        action="store_true",
+        help="Exit with code 1 if this diff introduces or expands structural clone groups",
     )
 
     sub.add_parser("mcp", help="Run DryLens stdio JSON-RPC 2.0 MCP server")
@@ -116,6 +167,43 @@ def main(argv: list[str] | None = None) -> int:
         if args.fail_on_score is not None and report.max_impact_score >= args.fail_on_score:
             return 1
         return 0
+
+    if args.command == "diff":
+        try:
+            langs = parse_language_filter(args.lang)
+            opts = ScanOptions(
+                languages=langs,
+                min_clone_lines=max(3, args.min_lines),
+                min_constant_occurrences=max(2, args.min_occurrences),
+                include_tests=bool(args.include_tests),
+            )
+            head_arg = None if str(args.head).upper() == "WORKTREE" else str(args.head)
+            diff_report = diff_git_refs(
+                Path(args.path),
+                base=str(args.base),
+                head=head_arg,
+                options=opts,
+            )
+        except Exception as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+        fmt = "sarif" if args.sarif else ("json" if args.json else str(args.format))
+        if fmt == "json":
+            print(json.dumps(diff_report.to_dict(), indent=2, ensure_ascii=False))
+        elif fmt == "sarif":
+            print(json.dumps(diff_report.to_sarif(), indent=2, ensure_ascii=False))
+        elif fmt == "markdown":
+            print(diff_report.to_markdown())
+        else:
+            print(diff_report.to_text())
+
+        should_fail = (
+            (args.fail_on_drift == "high" and diff_report.high_drift_count > 0)
+            or (args.fail_on_drift == "any" and len(diff_report.clone_drifts) > 0)
+            or (args.fail_on_new_clones and len(diff_report.new_clones) > 0)
+        )
+        return 1 if should_fail else 0
 
     parser.print_help()
     return 2

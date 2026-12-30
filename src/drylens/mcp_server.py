@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any, TextIO
 
+from drylens.diff import diff_git_refs
 from drylens.languages import parse_language_filter
 from drylens.models import ScanOptions
 from drylens.scanner import scan_directory
@@ -82,6 +83,59 @@ TOOLS: list[dict[str, Any]] = [
                 "path": {"type": "string", "description": "Directory or file path to scan."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 15},
                 "minLines": {"type": "integer", "minimum": 3, "maximum": 100, "default": 6},
+                "languages": {"type": "string", "description": "Optional language filter."},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "drylens_diff",
+        "description": (
+            "Analyze a git diff or PR between base and head (or WORKTREE) to report "
+            "new/expanded structural clones, clone drift (fix-propagation warnings where "
+            "one copy of a clone changed while siblings stayed stale), and new magic constants."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Git repo or subdirectory path."},
+                "base": {
+                    "type": "string",
+                    "default": "HEAD~1",
+                    "description": "Base git ref (e.g. origin/main, HEAD~1).",
+                },
+                "head": {
+                    "type": "string",
+                    "default": "WORKTREE",
+                    "description": "Head git ref or 'WORKTREE' for current working directory.",
+                },
+                "languages": {"type": "string", "description": "Optional language filter."},
+                "includeTests": {"type": "boolean", "default": False},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "drylens_clone_drift",
+        "description": (
+            "Check a git diff or PR specifically for fix-propagation / clone drift warnings: "
+            "cases where a bug fix or guard was added to one structural clone while sibling "
+            "copies in other files remained untouched."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Git repo or subdirectory path."},
+                "base": {
+                    "type": "string",
+                    "default": "HEAD~1",
+                    "description": "Base git ref (e.g. origin/main, HEAD~1).",
+                },
+                "head": {
+                    "type": "string",
+                    "default": "WORKTREE",
+                    "description": "Head git ref or 'WORKTREE' for current working directory.",
+                },
                 "languages": {"type": "string", "description": "Optional language filter."},
             },
             "required": ["path"],
@@ -198,6 +252,42 @@ def handle_jsonrpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
                         "filesScanned": report.files_scanned,
                         "totalClonesFound": len(report.clones),
                         "clones": [c.to_dict() for c in report.clones[:limit]],
+                    },
+                )
+
+            if name == "drylens_diff":
+                base_ref = str(args.get("base", "HEAD~1"))
+                raw_head = str(args.get("head", "WORKTREE"))
+                head_ref = None if raw_head.upper() == "WORKTREE" else raw_head
+                include_tests = bool(args.get("includeTests", False))
+                diff_report = diff_git_refs(
+                    target,
+                    base=base_ref,
+                    head=head_ref,
+                    options=ScanOptions(languages=langs, include_tests=include_tests),
+                )
+                return _make_tool_result(req_id, diff_report.to_dict())
+
+            if name == "drylens_clone_drift":
+                base_ref = str(args.get("base", "HEAD~1"))
+                raw_head = str(args.get("head", "WORKTREE"))
+                head_ref = None if raw_head.upper() == "WORKTREE" else raw_head
+                diff_report = diff_git_refs(
+                    target,
+                    base=base_ref,
+                    head=head_ref,
+                    options=ScanOptions(languages=langs),
+                )
+                return _make_tool_result(
+                    req_id,
+                    {
+                        "root": diff_report.root,
+                        "baseRef": diff_report.base_ref,
+                        "headRef": diff_report.head_ref,
+                        "filesChanged": diff_report.files_changed,
+                        "cloneDriftWarnings": len(diff_report.clone_drifts),
+                        "highSeverityDrifts": diff_report.high_drift_count,
+                        "cloneDrifts": [d.to_dict() for d in diff_report.clone_drifts],
                     },
                 )
 
