@@ -15,17 +15,59 @@ JSX_MARKERS: frozenset[str] = frozenset(
     {"jsx_element", "jsx_self_closing_element", "jsx_fragment"}
 )
 
-# Preserve UI component names & modifier/member call names during alpha-renaming so
-# `VStack { Text(...).padding(...) }` differs from `HStack { Image(...).frame(...) }`.
-PRESERVE_TEXT_NODES: frozenset[str] = frozenset(
+# Meaningful unnamed operator/logical tokens preserved in both exact and normalized AST
+# representations so edits like `<` -> `<=` or `&&` -> `||` are always detected as drift.
+SIGNIFICANT_OPERATOR_TOKENS: frozenset[str] = frozenset(
     {
-        "property_identifier",
-        "type_identifier",
-        "jsx_opening_element",
-        "jsx_closing_element",
-        "jsx_self_closing_element",
-        "binary_operator",
-        "comparison_operator",
+        "<",
+        "<=",
+        ">",
+        ">=",
+        "==",
+        "!=",
+        "===",
+        "!==",
+        "+",
+        "-",
+        "*",
+        "/",
+        "//",
+        "%",
+        "**",
+        "+=",
+        "-=",
+        "*=",
+        "/=",
+        "%=",
+        "&&",
+        "||",
+        "!",
+        "??",
+        "?.",
+        "&",
+        "|",
+        "^",
+        "~",
+        "<<",
+        ">>",
+        ">>>",
+        "..",
+        "...",
+        "..<",
+        "and",
+        "or",
+        "not",
+        "in",
+        "is",
+        "not in",
+        "is not",
+        "return",
+        "throw",
+        "raise",
+        "break",
+        "continue",
+        "await",
+        "yield",
     }
 )
 
@@ -196,8 +238,15 @@ def _canonicalize_ast(node: Node, lang_id: LanguageId) -> tuple[str, str, list[s
         exact_parts.append(f"({ntype}")
         norm_parts.append(f"({ntype}")
         tokens.append(ntype)
-        for ch in n.named_children:
-            visit(ch, False)
+        for ch in n.children:
+            if ch.is_named:
+                visit(ch, False)
+            else:
+                op = _node_text(ch).strip()
+                if op in SIGNIFICANT_OPERATOR_TOKENS:
+                    exact_parts.append(f"(OP:{op})")
+                    norm_parts.append(f"(OP:{op})")
+                    tokens.append(f"OP:{op}")
         exact_parts.append(")")
         norm_parts.append(")")
 

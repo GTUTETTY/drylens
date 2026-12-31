@@ -44,6 +44,19 @@ drylens diff --base origin/main --head HEAD --fail-on-drift --fail-on-new-clones
 drylens scan . --top 5
 ```
 
+## Drop-In GitHub Action
+
+```yaml
+- uses: actions/checkout@v4
+  with:
+    fetch-depth: 0
+- uses: GTUTETTY/drylens@v0.1.1
+  with:
+    fail-on-drift: high
+```
+
+See [docs/github-action.md](docs/github-action.md) for SARIF upload and Code Scanning setup.
+
 ## Example `drylens diff` Output
 
 ```text

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import difflib
 import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import quote
 
 from drylens import __version__
 from drylens.clones import CandidateUnit, _jaccard, detect_clones, extract_candidate_units
@@ -14,6 +16,7 @@ from drylens.constants import RawLiteralHit, aggregate_constants, extract_litera
 from drylens.git_snapshot import (
     SnapshotFile,
     compute_changed_paths,
+    compute_renamed_paths,
     load_git_ref_files,
     load_worktree_files,
     resolve_git_context,
@@ -25,6 +28,10 @@ from drylens.models import CloneFinding, CloneKind, ConstantFinding, ScanOptions
 DriftSeverity = Literal["high", "medium"]
 NewCloneStatus = Literal["new", "expanded"]
 NewConstantStatus = Literal["new", "grown"]
+
+
+def _sarif_uri(path: str) -> str:
+    return quote(path.replace("\\", "/"), safe="/-._~")
 
 
 @dataclass(frozen=True)
@@ -312,7 +319,7 @@ class DiffReport:
                 {
                     "id": idx,
                     "physicalLocation": {
-                        "artifactLocation": {"uri": u.file},
+                        "artifactLocation": {"uri": _sarif_uri(u.file)},
                         "region": {"startLine": u.start_line, "endLine": u.end_line},
                     },
                     "message": {
@@ -324,12 +331,13 @@ class DiffReport:
             results.append(
                 {
                     "ruleId": "drylens/clone-drift",
+                    "ruleIndex": 0,
                     "level": "warning" if drift.severity == "high" else "note",
                     "message": {"text": f"{drift.summary}. {drift.suggested_action}"},
                     "locations": [
                         {
                             "physicalLocation": {
-                                "artifactLocation": {"uri": primary.file},
+                                "artifactLocation": {"uri": _sarif_uri(primary.file)},
                                 "region": {
                                     "startLine": primary.start_line,
                                     "endLine": primary.end_line,
@@ -346,6 +354,7 @@ class DiffReport:
             results.append(
                 {
                     "ruleId": "drylens/new-clone",
+                    "ruleIndex": 1,
                     "level": "warning" if item.clone.impact_score >= 30 else "note",
                     "message": {
                         "text": (
@@ -357,7 +366,7 @@ class DiffReport:
                     "locations": [
                         {
                             "physicalLocation": {
-                                "artifactLocation": {"uri": first.file},
+                                "artifactLocation": {"uri": _sarif_uri(first.file)},
                                 "region": {
                                     "startLine": first.start_line,
                                     "endLine": first.end_line,
@@ -373,6 +382,7 @@ class DiffReport:
             results.append(
                 {
                     "ruleId": "drylens/new-constant",
+                    "ruleIndex": 2,
                     "level": "note",
                     "message": {
                         "text": (
@@ -385,7 +395,7 @@ class DiffReport:
                     "locations": [
                         {
                             "physicalLocation": {
-                                "artifactLocation": {"uri": first_occ.file},
+                                "artifactLocation": {"uri": _sarif_uri(first_occ.file)},
                                 "region": {
                                     "startLine": first_occ.start_line,
                                     "endLine": first_occ.end_line,
@@ -413,6 +423,10 @@ class DiffReport:
                 }
             ],
         }
+
+
+def _normalize_eol(raw: bytes) -> bytes:
+    return raw.replace(b"\r\n", b"\n")
 
 
 def _parse_snapshot_file(
@@ -462,38 +476,109 @@ def _extract_snippet_diff(
     return tuple(added[:6]), tuple(removed[:6])
 
 
-def _match_base_unit_in_head(
-    bu: CandidateUnit,
-    head_units_in_file: list[CandidateUnit],
-) -> CandidateUnit | None:
-    if not head_units_in_file:
-        return None
-    same_kind = [hu for hu in head_units_in_file if hu.kind == bu.kind]
-    if not same_kind:
-        return None
-
-    # 1. Preferred: exact symbol name match (nearest line if overloaded)
-    by_symbol = [hu for hu in same_kind if hu.symbol == bu.symbol]
-    if by_symbol:
-        return min(by_symbol, key=lambda hu: abs(hu.start_line - bu.start_line))
-
-    # 2. Fallback: same file, renamed symbol with strong structural overlap
-    best_unit: CandidateUnit | None = None
-    best_score = 0.0
-    for hu in same_kind:
-        sim = _jaccard(bu.shingles, hu.shingles)
-        if sim > best_score:
-            best_score = sim
-            best_unit = hu
-    if best_unit is not None and best_score >= 0.55:
-        return best_unit
-    return None
-
-
 def _unit_key(
     file: str, start_line: int, end_line: int, symbol: str | None
 ) -> tuple[str, int, int, str]:
     return (file, start_line, end_line, symbol or "<anonymous>")
+
+
+def _infer_content_renames(
+    base_files: dict[str, SnapshotFile],
+    head_files: dict[str, SnapshotFile],
+    existing_renames: dict[str, str],
+) -> dict[str, str]:
+    """Supplement git renames with normalized-content matching for untracked/worktree renames."""
+    renames = dict(existing_renames)
+    claimed_new = set(renames.values())
+    deleted = [p for p in sorted(base_files) if p not in head_files and p not in renames]
+    added = [p for p in sorted(head_files) if p not in base_files and p not in claimed_new]
+    if not deleted or not added:
+        return renames
+
+    added_by_content: dict[tuple[str, bytes], list[str]] = {}
+    for ap in added:
+        hf = head_files[ap]
+        added_by_content.setdefault((hf.lang_id, _normalize_eol(hf.content)), []).append(ap)
+
+    for dp in deleted:
+        bf = base_files[dp]
+        candidates = added_by_content.get((bf.lang_id, _normalize_eol(bf.content)))
+        if candidates:
+            target = candidates.pop(0)
+            renames[dp] = target
+            claimed_new.add(target)
+    return renames
+
+
+def _match_units_one_to_one(
+    base_units_group: list[CandidateUnit],
+    head_units_by_file: dict[str, list[CandidateUnit]],
+    file_renames: dict[str, str],
+) -> dict[tuple[str, int, int, str], CandidateUnit]:
+    """
+    One-to-one matching from base clone units to head units across files (including renames).
+
+    Pass 1 matches exact symbol names (preferring exact hash match, then nearest line).
+    Pass 2 matches remaining units by structural Jaccard similarity (>= 0.55) against
+    only UNCLAIMED head units so a deleted unit never aliases an already-matched sibling.
+    """
+    matched: dict[tuple[str, int, int, str], CandidateUnit] = {}
+    claimed_head: set[tuple[str, int, int, str]] = set()
+    unmatched: list[CandidateUnit] = []
+
+    # Pass 1: exact symbol matches in target file (accounting for renames)
+    for bu in base_units_group:
+        target_file = file_renames.get(bu.file, bu.file)
+        candidates = [
+            hu
+            for hu in head_units_by_file.get(target_file, [])
+            if hu.kind == bu.kind
+            and hu.symbol == bu.symbol
+            and _unit_key(hu.file, hu.start_line, hu.end_line, hu.symbol) not in claimed_head
+        ]
+        if candidates:
+            chosen = min(
+                candidates,
+                key=lambda hu: (
+                    0 if hu.exact_hash == bu.exact_hash else 1,
+                    abs(hu.start_line - bu.start_line),
+                ),
+            )
+            matched[_unit_key(bu.file, bu.start_line, bu.end_line, bu.symbol)] = chosen
+            claimed_head.add(
+                _unit_key(chosen.file, chosen.start_line, chosen.end_line, chosen.symbol)
+            )
+        else:
+            unmatched.append(bu)
+
+    # Pass 2: structural fallback ONLY against unclaimed head units in the same target file
+    for bu in unmatched:
+        target_file = file_renames.get(bu.file, bu.file)
+        candidates = [
+            hu
+            for hu in head_units_by_file.get(target_file, [])
+            if hu.kind == bu.kind
+            and _unit_key(hu.file, hu.start_line, hu.end_line, hu.symbol) not in claimed_head
+        ]
+        best_unit: CandidateUnit | None = None
+        best_score = 0.0
+        for hu in candidates:
+            sim = _jaccard(bu.shingles, hu.shingles)
+            if sim > best_score:
+                best_score = sim
+                best_unit = hu
+        if best_unit is not None and best_score >= 0.55:
+            matched[_unit_key(bu.file, bu.start_line, bu.end_line, bu.symbol)] = best_unit
+            claimed_head.add(
+                _unit_key(
+                    best_unit.file,
+                    best_unit.start_line,
+                    best_unit.end_line,
+                    best_unit.symbol,
+                )
+            )
+
+    return matched
 
 
 def diff_git_refs(
@@ -552,15 +637,27 @@ def diff_git_refs(
             max_file_bytes=opts.max_file_bytes,
         )
 
-    changed_paths = compute_changed_paths(git_root, subpath, base_sha, head_sha)
-    # Also ensure any path whose bytes actually differ between loaded snapshots is in changed_paths
-    for rel in set(base_files) | set(head_files):
-        bf = base_files.get(rel)
-        hf = head_files.get(rel)
-        if bf is None or hf is None or bf.content != hf.content:
-            changed_paths.add(rel)
+    git_changed = compute_changed_paths(git_root, subpath, base_sha, head_sha)
+    try:
+        git_renames = compute_renamed_paths(git_root, subpath, base_sha, head_sha)
+    except Exception:
+        git_renames = {}
+    file_renames = _infer_content_renames(base_files, head_files, git_renames)
 
-    # Parse snapshots while reusing AST parse results for byte-identical files
+    # Track real changes while avoiding CRLF false positives and max_files truncation artifacts
+    truncated = len(base_files) >= opts.max_files or len(head_files) >= opts.max_files
+    changed_paths: set[str] = set(git_changed)
+    for rel in set(base_files) & set(head_files):
+        if _normalize_eol(base_files[rel].content) != _normalize_eol(head_files[rel].content):
+            changed_paths.add(rel)
+    if not truncated:
+        for rel in set(base_files) ^ set(head_files):
+            changed_paths.add(rel)
+    for old_rel, new_rel in file_renames.items():
+        changed_paths.add(old_rel)
+        changed_paths.add(new_rel)
+
+    # Parse snapshots while reusing AST parse results for normalized-equal files
     parsed_cache: dict[str, tuple[list[CandidateUnit], list[RawLiteralHit]]] = {}
     base_units: list[CandidateUnit] = []
     base_literals: list[RawLiteralHit] = []
@@ -574,7 +671,7 @@ def diff_git_refs(
         base_literals.extend(l_list)
         if hf is not None and (
             (bf.blob_sha is not None and bf.blob_sha == hf.blob_sha)
-            or bf.content == hf.content
+            or _normalize_eol(bf.content) == _normalize_eol(hf.content)
         ):
             parsed_cache[rel] = (u_list, l_list)
 
@@ -607,71 +704,97 @@ def diff_git_refs(
 
     # 1. Detect Clone Drift / Fix-Propagation Warnings and track surviving base->head links
     drifts: list[CloneDriftWarning] = []
-    base_to_head_mapped: list[tuple[CloneFinding, set[tuple[str, str, str]]]] = []
+    base_to_head_mapped: list[tuple[CloneFinding, Counter[tuple[str, str, str]]]] = []
 
     for bc in base_clones:
-        mapped_head_members: set[tuple[str, str, str]] = set()
-        touched_base_group = any(o.file in changed_paths for o in bc.occurrences)
+        group_base_units = [
+            bu
+            for occ in bc.occurrences
+            if (
+                bu := base_unit_map.get(
+                    _unit_key(occ.file, occ.start_line, occ.end_line, occ.symbol)
+                )
+            )
+            is not None
+        ]
+        unit_matches = _match_units_one_to_one(group_base_units, head_units_by_file, file_renames)
 
-        changed_members: list[CloneDriftMember] = []
-        unchanged_members: list[CloneDriftMember] = []
+        mapped_head_counts: Counter[tuple[str, str, str]] = Counter()
+        for matched_hu in unit_matches.values():
+            mkey = (matched_hu.file, matched_hu.symbol or "<anonymous>", matched_hu.kind)
+            mapped_head_counts[mkey] += 1
+        base_to_head_mapped.append((bc, mapped_head_counts))
+
+        touched_base_group = any(
+            o.file in changed_paths or file_renames.get(o.file, o.file) in changed_paths
+            for o in bc.occurrences
+        )
+        if not touched_base_group:
+            continue
+
+        changed_pairs: list[tuple[CloneDriftMember, CandidateUnit]] = []
+        unchanged_pairs: list[tuple[CloneDriftMember, CandidateUnit]] = []
         any_structural_change = False
 
-        for occ in bc.occurrences:
-            bu = base_unit_map.get(_unit_key(occ.file, occ.start_line, occ.end_line, occ.symbol))
-            if bu is None:
-                continue
-            matched_hu = _match_base_unit_in_head(bu, head_units_by_file.get(bu.file, []))
-            if matched_hu is None:
-                # Duplicate was deleted/extracted — do not warn about removed duplication
+        for bu in group_base_units:
+            bkey = _unit_key(bu.file, bu.start_line, bu.end_line, bu.symbol)
+            target_hu = unit_matches.get(bkey)
+            if target_hu is None:
                 continue
 
-            mapped_head_members.add(
-                (matched_hu.file, matched_hu.symbol or "<anonymous>", matched_hu.kind)
-            )
-
-            if not touched_base_group:
-                continue
-
-            if bu.exact_hash != matched_hu.exact_hash:
-                structural = bu.normalized_hash != matched_hu.normalized_hash
+            if bu.exact_hash != target_hu.exact_hash:
+                structural = bu.normalized_hash != target_hu.normalized_hash
                 if structural:
                     any_structural_change = True
                 added, removed = _extract_snippet_diff(
                     base_files[bu.file].content if bu.file in base_files else None,
                     bu,
-                    head_files[matched_hu.file].content
-                    if matched_hu.file in head_files
+                    head_files[target_hu.file].content
+                    if target_hu.file in head_files
                     else None,
-                    matched_hu,
+                    target_hu,
                 )
-                changed_members.append(
-                    CloneDriftMember(
-                        file=matched_hu.file,
-                        symbol=matched_hu.symbol,
-                        start_line=matched_hu.start_line,
-                        end_line=matched_hu.end_line,
-                        changed=True,
-                        structural_change=structural,
-                        added_lines=added,
-                        removed_lines=removed,
+                changed_pairs.append(
+                    (
+                        CloneDriftMember(
+                            file=target_hu.file,
+                            symbol=target_hu.symbol,
+                            start_line=target_hu.start_line,
+                            end_line=target_hu.end_line,
+                            changed=True,
+                            structural_change=structural,
+                            added_lines=added,
+                            removed_lines=removed,
+                        ),
+                        target_hu,
                     )
                 )
             else:
-                unchanged_members.append(
-                    CloneDriftMember(
-                        file=matched_hu.file,
-                        symbol=matched_hu.symbol,
-                        start_line=matched_hu.start_line,
-                        end_line=matched_hu.end_line,
-                        changed=False,
-                        structural_change=False,
+                unchanged_pairs.append(
+                    (
+                        CloneDriftMember(
+                            file=target_hu.file,
+                            symbol=target_hu.symbol,
+                            start_line=target_hu.start_line,
+                            end_line=target_hu.end_line,
+                            changed=False,
+                            structural_change=False,
+                        ),
+                        target_hu,
                     )
                 )
 
-        base_to_head_mapped.append((bc, mapped_head_members))
+        if changed_pairs and unchanged_pairs:
+            # If the edit CONVERGED the changed clone(s) to match the unchanged sibling(s)
+            # identically, the PR reconciled existing drift rather than introducing new drift.
+            unchanged_exact_hashes = {hu.exact_hash for _, hu in unchanged_pairs}
+            if len(unchanged_exact_hashes) == 1 and all(
+                hu.exact_hash in unchanged_exact_hashes for _, hu in changed_pairs
+            ):
+                continue
 
-        if changed_members and unchanged_members:
+            changed_members = tuple(m for m, _ in changed_pairs)
+            unchanged_members = tuple(m for m, _ in unchanged_pairs)
             total_surviving = len(changed_members) + len(unchanged_members)
             severity: DriftSeverity = (
                 "high" if (bc.similarity >= 0.90 and any_structural_change) else "medium"
@@ -693,8 +816,8 @@ def diff_git_refs(
                     base_similarity=bc.similarity,
                     severity=severity,
                     summary=summary,
-                    changed_members=tuple(changed_members),
-                    unchanged_members=tuple(unchanged_members),
+                    changed_members=changed_members,
+                    unchanged_members=unchanged_members,
                     suggested_action=action,
                 )
             )
@@ -708,20 +831,22 @@ def diff_git_refs(
         )
     )
 
-    # 2. Detect New or Expanded Clone Groups introduced in touched files
+    # 2. Detect New or Expanded Clone Groups introduced in touched files (multiset-aware)
     new_clones: list[NewCloneFinding] = []
     for hc in head_clones:
         touched = tuple(sorted({o.file for o in hc.occurrences if o.file in changed_paths}))
         if not touched:
             continue
-        head_members = {(o.file, o.symbol or "<anonymous>", hc.kind) for o in hc.occurrences}
+        head_counts: Counter[tuple[str, str, str]] = Counter(
+            (o.file, o.symbol or "<anonymous>", str(hc.kind)) for o in hc.occurrences
+        )
 
         matched_base: CloneFinding | None = None
         best_overlap = 0
-        for bc, mapped_members in base_to_head_mapped:
+        for bc, mapped_counts in base_to_head_mapped:
             if bc.language != hc.language or bc.kind != hc.kind:
                 continue
-            overlap = len(head_members & mapped_members)
+            overlap = sum((head_counts & mapped_counts).values())
             if overlap > best_overlap:
                 best_overlap = overlap
                 matched_base = bc

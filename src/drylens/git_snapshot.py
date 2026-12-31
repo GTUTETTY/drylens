@@ -104,7 +104,15 @@ def _batch_read_blobs(git_root: Path, shas: list[str]) -> dict[str, bytes]:
             continue
         if len(parts) < 3:
             raise GitSnapshotError(f"Malformed git cat-file header: {header!r}")
+        if parts[0] != expected_sha:
+            raise GitSnapshotError(
+                f"Unexpected git cat-file object {parts[0]!r} (expected {expected_sha!r})."
+            )
         size = int(parts[2])
+        if pos + size > total:
+            raise GitSnapshotError(
+                f"Truncated git blob for {expected_sha}: expected {size} bytes, got {total - pos}."
+            )
         blob_bytes = raw[pos : pos + size]
         pos += size
         if pos < total and raw[pos : pos + 1] == b"\n":
@@ -233,3 +241,40 @@ def compute_changed_paths(
                 changed.add(rel)
 
     return changed
+
+
+def compute_renamed_paths(
+    git_root: Path,
+    subpath: str,
+    base_sha: str,
+    head_sha: str | None,
+) -> dict[str, str]:
+    """Return `{old_rel_path: new_rel_path}` for git-detected file renames."""
+    args = ["diff", "-M", "--name-status", "-z", base_sha]
+    if head_sha is not None:
+        args.append(head_sha)
+    if subpath:
+        args.extend(["--", subpath])
+
+    raw = _run_git(git_root, args)
+    tokens = [tok.decode("utf-8", errors="replace") for tok in raw.split(b"\0") if tok]
+    renames: dict[str, str] = {}
+    idx = 0
+    while idx < len(tokens):
+        status = tokens[idx]
+        idx += 1
+        if status.startswith(("R", "C")):
+            if idx + 1 >= len(tokens):
+                break
+            old_repo_rel = tokens[idx]
+            new_repo_rel = tokens[idx + 1]
+            idx += 2
+            if status.startswith("R"):
+                old_rel = _strip_subpath(old_repo_rel, subpath)
+                new_rel = _strip_subpath(new_repo_rel, subpath)
+                if old_rel is not None and new_rel is not None:
+                    renames[old_rel] = new_rel
+        else:
+            if idx < len(tokens):
+                idx += 1
+    return renames

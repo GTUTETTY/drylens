@@ -7,13 +7,14 @@ import sys
 from pathlib import Path
 from typing import Any, TextIO
 
+from drylens import __version__
 from drylens.diff import diff_git_refs
 from drylens.languages import parse_language_filter
 from drylens.models import ScanOptions
 from drylens.scanner import scan_directory
 
 SERVER_NAME = "drylens"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = __version__
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS: list[dict[str, Any]] = [
@@ -161,11 +162,44 @@ def _make_tool_result(
     }
 
 
+def _expect_optional_str(args: dict[str, Any], key: str, default: str | None = None) -> str | None:
+    if key not in args:
+        return default
+    val = args[key]
+    if val is None:
+        if default is not None:
+            raise ValueError(f"Argument '{key}' must be a non-empty string.")
+        return None
+    if not isinstance(val, str):
+        raise ValueError(f"Argument '{key}' must be a string.")
+    return val
+
+
+def _expect_bool(args: dict[str, Any], key: str, default: bool = False) -> bool:
+    if key not in args:
+        return default
+    val = args[key]
+    if not isinstance(val, bool):
+        raise ValueError(f"Argument '{key}' must be a boolean.")
+    return val
+
+
+def _expect_int(
+    args: dict[str, Any], key: str, *, default: int, minimum: int, maximum: int
+) -> int:
+    if key not in args:
+        return default
+    val = args[key]
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"Argument '{key}' must be an integer.")
+    return max(minimum, min(maximum, val))
+
+
 def handle_jsonrpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
     """Process one parsed JSON-RPC 2.0 request and return a response dict (or None)."""
     method = msg.get("method")
     req_id = msg.get("id")
-    params = msg.get("params") or {}
+    raw_params = msg.get("params")
 
     if not isinstance(method, str):
         return _make_error(req_id, -32600, "Invalid Request: missing method.")
@@ -173,6 +207,13 @@ def handle_jsonrpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
     # Notifications have no id and expect no reply
     if req_id is None and method.startswith("notifications/"):
         return None
+
+    if raw_params is None:
+        params: dict[str, Any] = {}
+    elif isinstance(raw_params, dict):
+        params = raw_params
+    else:
+        return _make_error(req_id, -32602, "Invalid params: expected JSON object.")
 
     if method == "initialize":
         return {
@@ -193,7 +234,9 @@ def handle_jsonrpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
 
     if method == "tools/call":
         name = params.get("name")
-        args = params.get("arguments") or {}
+        args = params.get("arguments")
+        if args is None:
+            args = {}
         if not isinstance(name, str) or not isinstance(args, dict):
             return _make_error(req_id, -32602, "Invalid tools/call parameters.")
         try:
@@ -201,11 +244,12 @@ def handle_jsonrpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
             if not isinstance(raw_path, str) or not raw_path.strip():
                 raise ValueError("Argument 'path' must be a non-empty string.")
             target = Path(raw_path).resolve()
-            langs = parse_language_filter(args.get("languages"))
+            raw_langs = _expect_optional_str(args, "languages", None)
+            langs = parse_language_filter(raw_langs)
 
             if name == "drylens_top_refactors":
-                top = max(1, min(25, int(args.get("top", 5))))
-                include_tests = bool(args.get("includeTests", False))
+                top = _expect_int(args, "top", default=5, minimum=1, maximum=25)
+                include_tests = _expect_bool(args, "includeTests", False)
                 report = scan_directory(
                     target,
                     ScanOptions(languages=langs, top=top, include_tests=include_tests),
@@ -222,8 +266,8 @@ def handle_jsonrpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
                 )
 
             if name == "drylens_scan_constants":
-                limit = max(1, min(50, int(args.get("limit", 15))))
-                min_occ = max(2, min(50, int(args.get("minOccurrences", 3))))
+                limit = _expect_int(args, "limit", default=15, minimum=1, maximum=50)
+                min_occ = _expect_int(args, "minOccurrences", default=3, minimum=2, maximum=50)
                 report = scan_directory(
                     target,
                     ScanOptions(languages=langs, min_constant_occurrences=min_occ),
@@ -239,8 +283,8 @@ def handle_jsonrpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
                 )
 
             if name == "drylens_scan_clones":
-                limit = max(1, min(50, int(args.get("limit", 15))))
-                min_lines = max(3, min(100, int(args.get("minLines", 6))))
+                limit = _expect_int(args, "limit", default=15, minimum=1, maximum=50)
+                min_lines = _expect_int(args, "minLines", default=6, minimum=3, maximum=100)
                 report = scan_directory(
                     target,
                     ScanOptions(languages=langs, min_clone_lines=min_lines),
@@ -256,10 +300,11 @@ def handle_jsonrpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
                 )
 
             if name == "drylens_diff":
-                base_ref = str(args.get("base", "HEAD~1"))
-                raw_head = str(args.get("head", "WORKTREE"))
+                base_ref = _expect_optional_str(args, "base", "HEAD~1")
+                raw_head = _expect_optional_str(args, "head", "WORKTREE")
+                assert base_ref is not None and raw_head is not None
                 head_ref = None if raw_head.upper() == "WORKTREE" else raw_head
-                include_tests = bool(args.get("includeTests", False))
+                include_tests = _expect_bool(args, "includeTests", False)
                 diff_report = diff_git_refs(
                     target,
                     base=base_ref,
@@ -269,8 +314,9 @@ def handle_jsonrpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
                 return _make_tool_result(req_id, diff_report.to_dict())
 
             if name == "drylens_clone_drift":
-                base_ref = str(args.get("base", "HEAD~1"))
-                raw_head = str(args.get("head", "WORKTREE"))
+                base_ref = _expect_optional_str(args, "base", "HEAD~1")
+                raw_head = _expect_optional_str(args, "head", "WORKTREE")
+                assert base_ref is not None and raw_head is not None
                 head_ref = None if raw_head.upper() == "WORKTREE" else raw_head
                 diff_report = diff_git_refs(
                     target,
@@ -312,7 +358,10 @@ def serve_stdio(stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout) -> int:
             if not isinstance(msg, dict):
                 resp = _make_error(None, -32600, "Invalid Request: expected JSON object.")
             else:
-                resp = handle_jsonrpc_message(msg)
+                try:
+                    resp = handle_jsonrpc_message(msg)
+                except Exception as exc:
+                    resp = _make_error(msg.get("id"), -32603, f"Internal error: {exc}")
         if resp is not None:
             stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
             stdout.flush()

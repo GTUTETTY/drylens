@@ -135,9 +135,11 @@ class ScanReport:
     max_impact_score: float = 0.0
 
     def to_dict(self, *, max_constants: int = 15, max_clones: int = 15) -> dict[str, Any]:
+        from drylens import __version__
+
         return {
             "tool": "drylens",
-            "version": "0.1.0",
+            "version": __version__,
             "root": self.root,
             "filesScanned": self.files_scanned,
             "filesByLanguage": self.files_by_language,

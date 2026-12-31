@@ -272,3 +272,169 @@ def test_new_clone_introduced_in_worktree_and_cli_fail_gates(
     assert drift_mcp["result"]["isError"] is False
     drift_payload = json.loads(drift_mcp["result"]["content"][0]["text"])
     assert drift_payload["cloneDriftWarnings"] == 0
+
+
+def test_adversarial_diff_edge_cases_operator_rename_converge_samefile_sarif_mcp(
+    tmp_path: Path,
+) -> None:
+    import io
+
+    from drylens.mcp_server import serve_stdio
+
+    _init_repo(tmp_path)
+
+    fn = """def calc(x: int) -> int:
+    amount = x * 42
+    if amount < 125:
+        amount = amount + 78
+    total = amount * 57
+    return total + 72
+"""
+    _write(tmp_path, "a b#1.py", fn)
+    _write(tmp_path, "s p%.py", fn.replace("calc", "refund"))
+    _write(
+        tmp_path,
+        "same_methods.py",
+        "class A:\n"
+        + "\n".join("    " + line for line in fn.splitlines())
+        + "\n\nclass B:\n"
+        + "\n".join("    " + line for line in fn.splitlines())
+        + "\n",
+    )
+    _write(
+        tmp_path,
+        "three_in_one.py",
+        fn + "\n" + fn.replace("calc", "refund") + "\n" + fn.replace("calc", "invoice"),
+    )
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-m", "base edge cases")
+
+    # 1. Operator-only bug fix (`<` -> `<=`) MUST trigger HIGH clone drift + percent-encoded SARIF
+    _write(tmp_path, "a b#1.py", fn.replace("<", "<="))
+    op_report = diff_git_refs(
+        tmp_path, base="HEAD", head=None, options=ScanOptions(languages=("python",))
+    )
+    assert len(op_report.clone_drifts) == 1
+    assert op_report.clone_drifts[0].severity == "high"
+    sarif = op_report.to_sarif()
+    drift_res = [r for r in sarif["runs"][0]["results"] if r["ruleId"] == "drylens/clone-drift"][0]
+    assert drift_res["ruleIndex"] == 0
+    loc_uri = drift_res["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+    assert loc_uri == "a%20b%231.py"
+    assert (
+        drift_res["relatedLocations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+        == "s%20p%25.py"
+    )
+    _write(tmp_path, "a b#1.py", fn)
+
+    # 2. Same-name methods in two classes + comment edit MUST NOT create false new clone
+    _write(
+        tmp_path,
+        "same_methods.py",
+        "# harmless comment\n" + (tmp_path / "same_methods.py").read_text(encoding="utf-8"),
+    )
+    same_name_rep = diff_git_refs(
+        tmp_path, base="HEAD", head=None, options=ScanOptions(languages=("python",))
+    )
+    assert same_name_rep.clone_drifts == ()
+    assert same_name_rep.new_clones == ()
+    _git(tmp_path, "checkout", "--", "same_methods.py")
+
+    # 3. 3-in-same-file (distinct body): delete middle & fix first -> 1 changed + 1 unchanged
+    fn_three = """def compute_fee(val: int) -> int:
+    tax = val * 19
+    if tax > 500:
+        tax = tax - 35
+    net = tax + val
+    return net * 2
+"""
+    _write(
+        tmp_path,
+        "three_in_one.py",
+        fn_three
+        + "\n"
+        + fn_three.replace("compute_fee", "compute_refund")
+        + "\n"
+        + fn_three.replace("compute_fee", "compute_invoice"),
+    )
+    _git(tmp_path, "add", "three_in_one.py")
+    _git(tmp_path, "commit", "-m", "distinct 3-in-one file")
+
+    fix_three = fn_three.replace("    net =", "    if val <= 0:\n        return 0\n    net =")
+    _write(
+        tmp_path,
+        "three_in_one.py",
+        fix_three + "\n" + fn_three.replace("compute_fee", "compute_invoice"),
+    )
+    three_rep = diff_git_refs(
+        tmp_path, base="HEAD", head=None, options=ScanOptions(languages=("python",))
+    )
+    assert len(three_rep.clone_drifts) == 1
+    assert len(three_rep.clone_drifts[0].changed_members) == 1
+    assert len(three_rep.clone_drifts[0].unchanged_members) == 1
+    assert three_rep.clone_drifts[0].unchanged_members[0].symbol == "compute_invoice"
+    _git(tmp_path, "checkout", "--", "three_in_one.py")
+
+    # 4. Pure file rename (`a b#1.py` -> `renamed.py`) MUST NOT flag existing clone as NEW
+    (tmp_path / "a b#1.py").rename(tmp_path / "renamed.py")
+    rename_rep = diff_git_refs(
+        tmp_path, base="HEAD", head=None, options=ScanOptions(languages=("python",))
+    )
+    assert rename_rep.clone_drifts == ()
+    assert rename_rep.new_clones == ()
+
+    # 5. Rename + fix in sibling (`s p%.py`) MUST still catch clone drift against `renamed.py`!
+    fix_fn = fn.replace("    total", "    if x == 0:\n        return 0\n    total")
+    _write(tmp_path, "s p%.py", fix_fn.replace("calc", "refund"))
+    rename_fix_rep = diff_git_refs(
+        tmp_path, base="HEAD", head=None, options=ScanOptions(languages=("python",))
+    )
+    assert len(rename_fix_rep.clone_drifts) == 1
+    assert any(u.file == "renamed.py" for u in rename_fix_rep.clone_drifts[0].unchanged_members)
+    (tmp_path / "renamed.py").unlink()
+    _git(tmp_path, "checkout", "--", ".")
+
+    # 6. Converging divergent sibling (distinct pair) to match original MUST NOT trigger drift
+    fn_conv = """def score_item(n: int) -> int:
+    base = n * 13
+    if base > 90:
+        base = base + 17
+    final = base * 3
+    return final + 99
+"""
+    _write(tmp_path, "conv_a.py", fn_conv)
+    _write(tmp_path, "conv_b.py", fn_conv.replace("score_item", "score_other").replace("99", "88"))
+    _git(tmp_path, "add", "conv_a.py", "conv_b.py")
+    _git(tmp_path, "commit", "-m", "diverged sibling pair")
+    _write(tmp_path, "conv_b.py", fn_conv.replace("score_item", "score_other"))
+    converge_rep = diff_git_refs(
+        tmp_path, base="HEAD", head=None, options=ScanOptions(languages=("python",))
+    )
+    assert converge_rep.clone_drifts == ()
+
+    # 7. MCP malformed params (`params: [1]`) & bad argument types never crash stdio loop
+    raw_in = (
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": [1]})
+        + "\n"
+        + json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "drylens_diff",
+                    "arguments": {"path": str(tmp_path), "includeTests": "false"},
+                },
+            }
+        )
+        + "\n"
+        + json.dumps({"jsonrpc": "2.0", "id": 3, "method": "ping"})
+        + "\n"
+    )
+    out_buf = io.StringIO()
+    assert serve_stdio(io.StringIO(raw_in), out_buf) == 0
+    replies = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]
+    assert len(replies) == 3
+    assert replies[0]["error"]["code"] == -32602
+    assert replies[1]["result"]["isError"] is True
+    assert replies[2]["result"] == {}
