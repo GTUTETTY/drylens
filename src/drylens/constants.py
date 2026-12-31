@@ -151,6 +151,10 @@ TRIVIAL_STRINGS: frozenset[str] = frozenset(
         "continue",
         "email",
         "password",
+        "use client",
+        "use server",
+        "use strict",
+        "use cache",
     }
 )
 

@@ -55,7 +55,7 @@ drylens scan . --top 5
     fail-on-drift: high
 ```
 
-See [docs/github-action.md](docs/github-action.md) for SARIF upload and Code Scanning setup.
+See [docs/github-action.md](docs/github-action.md) for SARIF upload and Code Scanning setup, and [docs/benchmarks.md](docs/benchmarks.md) for measured performance and false-positive audits across 1,200+ real OSS files.
 
 ## Example `drylens diff` Output
 

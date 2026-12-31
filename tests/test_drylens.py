@@ -175,6 +175,7 @@ import React from "react";
 const IGNORED_CONST = "https://api.acme.dev/v1/metrics";
 
 export function MetricCard({ label, total }: { label: string; total: number }) {
+  "use client";
   return (
     <section className="card-shell" style={{ borderColor: "#2563EB" }}>
       <header className="card-head">{label}</header>
@@ -263,11 +264,12 @@ def test_noise():
     assert ("tsx", "ui-component") in clone_langs
     assert ("python", "function") in clone_langs
 
-    # URL and hex color and numeric threshold detected
+    # URL and hex color and numeric threshold detected; JS/React directives ignored
     const_vals = {c.value for c in report.constants}
     assert "https://api.acme.dev/v1/metrics" in const_vals
     assert "#2563EB" in const_vals
     assert "30000" in const_vals
+    assert "use client" not in const_vals
 
 
 def test_cli_json_and_fail_on_score(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
