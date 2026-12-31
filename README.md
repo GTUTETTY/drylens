@@ -24,7 +24,8 @@ DryLens parses your repo with native C-speed **Tree-sitter** grammars — via CL
 ## Quick Start
 
 ```bash
-pip install -e .
+# Install from PyPI (or directly from GitHub: pip install git+https://github.com/GTUTETTY/drylens.git)
+pip install drylens
 
 # 1. Pull Request Radar: catch clone drift & new duplication vs origin/main
 drylens diff --base origin/main --head HEAD

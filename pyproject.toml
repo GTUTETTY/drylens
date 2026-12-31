@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "drylens"
 version = "0.1.0"
-description = "Multi-language Tree-sitter CLI and MCP server that ranks the highest-leverage DRY refactors across TypeScript/TSX, Python, Swift/SwiftUI, and Kotlin/Compose."
+description = "Multi-language Tree-sitter CLI, PR clone-drift detector, and MCP server across TypeScript/TSX, Python, Swift/SwiftUI, and Kotlin/Compose."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
@@ -15,7 +15,9 @@ keywords = [
   "ast",
   "refactoring",
   "code-clones",
+  "clone-drift",
   "magic-constants",
+  "sarif",
   "mcp",
   "swiftui",
   "jetpack-compose",
@@ -40,6 +42,12 @@ dependencies = [
   "tree-sitter-swift>=0.7.0",
   "tree-sitter-kotlin>=1.1.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/GTUTETTY/drylens"
+Repository = "https://github.com/GTUTETTY/drylens"
+Issues = "https://github.com/GTUTETTY/drylens/issues"
+Changelog = "https://github.com/GTUTETTY/drylens/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = [
