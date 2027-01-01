@@ -244,7 +244,7 @@ class DiffReport:
             for d in self.clone_drifts:
                 pct = int(round(d.base_similarity * 100))
                 lines.append(
-                    f"- **{d.severity.upper()}** — {d.summary} "
+                    f"- **{d.severity.upper()}**: {d.summary} "
                     f"(`{d.language}` {d.kind}, {pct}% base similarity)"
                 )
                 for m in d.changed_members:
